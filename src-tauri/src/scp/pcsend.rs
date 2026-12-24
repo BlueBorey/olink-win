@@ -212,7 +212,7 @@ async fn serve() -> anyhow::Result<u16> {
     let key = PrivateKeyDer::from_pem_slice(id.key_pem.as_bytes())?;
     // Explicit provider: both aws-lc-rs and ring are compiled in, so the
     // process-default lookup panics (and took the whole data channel with it).
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
@@ -390,10 +390,12 @@ async fn watch_drop_folder() {
 }
 
 /// An inotify watch on one directory (files written or moved into it).
+#[cfg(target_os = "linux")]
 struct DirWatch {
     fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
 }
 
+#[cfg(target_os = "linux")]
 impl DirWatch {
     fn new(dir: &std::path::Path) -> std::io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -428,6 +430,21 @@ impl DirWatch {
                 Err(_would_block) => continue,
             }
         }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct DirWatch;
+
+#[cfg(not(target_os = "linux"))]
+impl DirWatch {
+    fn new(_dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn changed(&self) -> std::io::Result<()> {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
     }
 }
 
@@ -968,6 +985,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), b"A").unwrap();
         std::fs::write(root.join("2026/nov/b.txt"), b"BB").unwrap();
         std::fs::write(root.join("2026/z.txt"), b"").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", root.join("link")).unwrap();
         let f = SendFile::folder(root.clone(), "Photos".into()).unwrap();
         let order: Vec<(&str, bool)> = f.folder.iter().map(|e| (e.rel.as_str(), e.dir)).collect();

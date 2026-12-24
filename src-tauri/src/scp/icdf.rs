@@ -228,8 +228,7 @@ pub struct FileRecv {
 
 /// Where received files go: ~/Downloads/Olink/
 pub fn download_dir() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
-    home.join("Downloads").join("Olink")
+    crate::util::home_dir().join("Downloads").join("Olink")
 }
 
 /// Bidi overrides and zero-width characters: they let a name like

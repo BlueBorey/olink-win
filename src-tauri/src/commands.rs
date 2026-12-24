@@ -33,40 +33,56 @@ pub async fn set_settings(settings: Value) -> Result<(), String> {
 #[tauri::command]
 pub async fn pick_files_to_send(window: tauri::WebviewWindow, folders: Option<bool>) -> Result<usize, String> {
     let folders = folders.unwrap_or(false);
-    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<std::path::PathBuf>>();
-    let w = window.clone();
-    window
-        .run_on_main_thread(move || {
-            use gtk::prelude::*;
-            use std::cell::RefCell;
-            use std::rc::Rc;
-            let parent = w.gtk_window().ok();
-            let title = crate::i18n::t(if folders { "dialog.send_folders" } else { "dialog.send_files" }, &[]);
-            let accept = crate::i18n::t("dialog.send", &[]);
-            let cancel_label = crate::i18n::t("dialog.cancel", &[]);
-            let dlg = gtk::FileChooserNative::new(
-                Some(&title),
-                parent.as_ref(),
-                if folders { gtk::FileChooserAction::SelectFolder } else { gtk::FileChooserAction::Open },
-                Some(&accept),
-                Some(&cancel_label),
-            );
-            dlg.set_select_multiple(true);
-            dlg.set_modal(true);
-            // GTK doesn't keep native dialogs alive: hold it until it answers.
-            let keep = Rc::new(RefCell::new(Some(dlg.clone())));
-            let tx = RefCell::new(Some(tx));
-            dlg.connect_response(move |d, resp| {
-                let files = if resp == gtk::ResponseType::Accept { d.filenames() } else { vec![] };
-                if let Some(tx) = tx.borrow_mut().take() {
-                    let _ = tx.send(files);
-                }
-                keep.borrow_mut().take();
-            });
-            dlg.show();
+    #[cfg(windows)]
+    let paths: Vec<std::path::PathBuf> = {
+        let title = crate::i18n::t(if folders { "dialog.send_folders" } else { "dialog.send_files" }, &[]);
+        tauri::async_runtime::spawn_blocking(move || {
+            let dlg = rfd::FileDialog::new().set_title(&title);
+            if folders {
+                dlg.pick_folders().unwrap_or_default()
+            } else {
+                dlg.pick_files().unwrap_or_default()
+            }
         })
-        .map_err(|e| e.to_string())?;
-    let paths = rx.await.map_err(|_| crate::i18n::t("dialog.picker_closed", &[]))?;
+        .await
+        .unwrap_or_default()
+    };
+    #[cfg(not(windows))]
+    let paths: Vec<std::path::PathBuf> = {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<std::path::PathBuf>>();
+        let w = window.clone();
+        window
+            .run_on_main_thread(move || {
+                use gtk::prelude::*;
+                use std::cell::RefCell;
+                use std::rc::Rc;
+                let parent = w.gtk_window().ok();
+                let title = crate::i18n::t(if folders { "dialog.send_folders" } else { "dialog.send_files" }, &[]);
+                let accept = crate::i18n::t("dialog.send", &[]);
+                let cancel_label = crate::i18n::t("dialog.cancel", &[]);
+                let dlg = gtk::FileChooserNative::new(
+                    Some(&title),
+                    parent.as_ref(),
+                    if folders { gtk::FileChooserAction::SelectFolder } else { gtk::FileChooserAction::Open },
+                    Some(&accept),
+                    Some(&cancel_label),
+                );
+                dlg.set_select_multiple(true);
+                dlg.set_modal(true);
+                let keep = Rc::new(RefCell::new(Some(dlg.clone())));
+                let tx = RefCell::new(Some(tx));
+                dlg.connect_response(move |d, resp| {
+                    let files = if resp == gtk::ResponseType::Accept { d.filenames() } else { vec![] };
+                    if let Some(tx) = tx.borrow_mut().take() {
+                        let _ = tx.send(files);
+                    }
+                    keep.borrow_mut().take();
+                });
+                dlg.show();
+            })
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| crate::i18n::t("dialog.picker_closed", &[]))?
+    };
     if paths.is_empty() || !confirm_if_big(&window, &paths).await {
         return Ok(0); // cancelled
     }
@@ -94,6 +110,24 @@ async fn confirm_if_big(window: &tauri::WebviewWindow, paths: &[std::path::PathB
             detail.push_str(&crate::i18n::t("dialog.big_part", &[("part", part), ("size", &human_bytes(*bytes))]));
         }
     }
+    #[cfg(windows)]
+    {
+        let _ = window;
+        let ok = tauri::async_runtime::spawn_blocking(move || {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Info)
+                .set_title(&title)
+                .set_description(&detail)
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show()
+                == rfd::MessageDialogResult::Ok
+        })
+        .await
+        .unwrap_or(false);
+        return ok;
+    }
+    #[cfg(not(windows))]
+    {
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
     let w = window.clone();
     let shown = window.run_on_main_thread(move || {
@@ -120,6 +154,7 @@ async fn confirm_if_big(window: &tauri::WebviewWindow, paths: &[std::path::PathB
         dlg.show_all();
     });
     shown.is_ok() && rx.await.unwrap_or(false)
+    }
 }
 
 /// Files and bytes about to be sent, and the biggest part of a folder.
@@ -240,7 +275,11 @@ pub fn open_received_folder() -> Result<(), String> {
         crate::i18n::t("dialog.open_failed", &[("path", &dir.display().to_string()), ("error", &e.to_string())])
     };
     std::fs::create_dir_all(&dir).map_err(|e| open_err(&e))?;
-    std::process::Command::new("xdg-open")
+    #[cfg(windows)]
+    let opener = "explorer";
+    #[cfg(not(windows))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
         .arg(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

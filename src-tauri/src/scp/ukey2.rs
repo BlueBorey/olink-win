@@ -9,7 +9,9 @@
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use aws_lc_rs::agreement::{agree_ephemeral, EphemeralPrivateKey, ParsedPublicKey, UnparsedPublicKey, ECDH_P256};
+use p256::ecdh::EphemeralSecret;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::PublicKey;
 use hkdf::Hkdf;
 use prost::Message;
 use rand::RngCore;
@@ -124,10 +126,9 @@ fn from_java_bigint(b: &[u8]) -> anyhow::Result<[u8; 32]> {
 }
 
 /// A fresh ephemeral P-256 key and its uncompressed point (0x04 ‖ x ‖ y).
-fn new_key() -> anyhow::Result<(EphemeralPrivateKey, Vec<u8>)> {
-    let rng = aws_lc_rs::rand::SystemRandom::new();
-    let k = EphemeralPrivateKey::generate(&ECDH_P256, &rng).map_err(|_| anyhow::anyhow!("P-256 keygen failed"))?;
-    let point = k.compute_public_key().map_err(|_| anyhow::anyhow!("P-256 public key failed"))?.as_ref().to_vec();
+fn new_key() -> anyhow::Result<(EphemeralSecret, Vec<u8>)> {
+    let k = EphemeralSecret::random(&mut rand::rngs::OsRng);
+    let point = k.public_key().to_encoded_point(false).as_bytes().to_vec();
     anyhow::ensure!(point.len() == 65 && point[0] == 4, "unexpected P-256 point encoding");
     Ok((k, point))
 }
@@ -149,14 +150,16 @@ pub fn decode_public_key(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut point = vec![4u8];
     point.extend_from_slice(&from_java_bigint(&ec.x)?);
     point.extend_from_slice(&from_java_bigint(&ec.y)?);
-    ParsedPublicKey::try_from(&UnparsedPublicKey::new(&ECDH_P256, &point))
+    PublicKey::from_sec1_bytes(&point)
         .map_err(|_| anyhow::anyhow!("peer public key is not on P-256"))?;
     Ok(point)
 }
 
 /// ECDH with our ephemeral key → raw 32-byte shared x-coordinate.
-fn ecdh(secret: EphemeralPrivateKey, peer_point: &[u8]) -> anyhow::Result<Vec<u8>> {
-    agree_ephemeral(secret, &UnparsedPublicKey::new(&ECDH_P256, peer_point), anyhow::anyhow!("ECDH failed"), |z| Ok(z.to_vec()))
+fn ecdh(secret: EphemeralSecret, peer_point: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let peer = PublicKey::from_sec1_bytes(peer_point)
+        .map_err(|_| anyhow::anyhow!("peer public key is not on P-256"))?;
+    Ok(secret.diffie_hellman(&peer).raw_secret_bytes().to_vec())
 }
 
 /// Single-block HKDF-SHA256 (matches the phone's `i2.a.a(key, salt, info)`).
@@ -201,7 +204,7 @@ fn derive(z: &[u8], client_init_msg: &[u8], server_init_msg: &[u8], iv_spec: &[u
 
 /// UKey2 responder (the PC / SCP server side).
 pub struct Responder {
-    secret: EphemeralPrivateKey,
+    secret: EphemeralSecret,
     client_init_msg: Vec<u8>,
     server_init_msg: Vec<u8>,
     commitment: Vec<u8>,
@@ -263,7 +266,7 @@ impl Responder {
 
 /// UKey2 initiator — mirrors the phone. Used only to test the responder.
 pub struct Initiator {
-    secret: EphemeralPrivateKey,
+    secret: EphemeralSecret,
     client_init_msg: Vec<u8>,
     client_finished_msg: Vec<u8>,
     iv_spec: Vec<u8>,

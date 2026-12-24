@@ -556,16 +556,11 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
 /// TCP keepalive on the phone's data channel: probes after 60 s of silence,
 /// every 15 s, 5 misses = gone (about 2 minutes to notice a phone that left).
 fn enable_keepalive(s: &tokio::net::TcpStream) {
-    use std::os::fd::AsRawFd;
-    let fd = s.as_raw_fd();
-    let set = |level: libc::c_int, opt: libc::c_int, v: libc::c_int| {
-        // SAFETY: setsockopt on our own socket with a valid int option.
-        unsafe { libc::setsockopt(fd, level, opt, (&v as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) }
-    };
-    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
+    let sock = socket2::SockRef::from(s);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(15));
+    let _ = sock.set_tcp_keepalive(&ka);
 }
 
 /// Bounds how many connections (paired or not) we serve at once, so a flood
@@ -606,17 +601,31 @@ fn local_ip() -> anyhow::Result<String> {
 }
 
 async fn bt_mac() -> anyhow::Result<String> {
-    let session = bluer::Session::new().await?;
-    Ok(session.default_adapter().await?.address().await?.to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let session = bluer::Session::new().await?;
+        Ok(session.default_adapter().await?.address().await?.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok("02:00:00:00:00:01".to_string())
+    }
 }
 
 /// The pairing QR as an SVG file in the private runtime dir (for the CLI).
 fn save_qr(svg: &str) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = crate::util::private_dir()?.join("pairing-qr.svg");
     let _ = std::fs::remove_file(&path);
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(svg.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(svg.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(svg.as_bytes())?;
+    }
     Ok(path)
 }
 
@@ -1197,31 +1206,27 @@ fn sdp_announce(query: &str, ip: &str) -> String {
 }
 
 fn pairing_dir() -> anyhow::Result<std::path::PathBuf> {
-    Ok(std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
-        .ok_or_else(|| anyhow::anyhow!("no HOME"))?
-        .join("olink"))
+    Ok(crate::util::data_dir())
 }
 
 fn save_pairing(p: &crate::scp::server::Paired) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
-        .ok_or_else(|| anyhow::anyhow!("no HOME"))?
-        .join("olink");
+    let dir = crate::util::data_dir();
     // The id comes from the peer: allow only hex so it can't escape `dir`.
     anyhow::ensure!(
         (1..=32).contains(&p.peer_device_id.len()) && p.peer_device_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "peer device id {:?} is not hex; not saving",
         p.peer_device_id
     );
+    #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir)?;
     }
     let path = dir.join(format!("pairing-{}.json", p.peer_device_id));
     let rec = serde_json::json!({
@@ -1234,11 +1239,15 @@ fn save_pairing(p: &crate::scp::server::Paired) -> anyhow::Result<std::path::Pat
         "session_iv": hex::encode(p.ukey2.session_iv),
         "paired_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
     });
-    // Written to a fresh temp file, then renamed over: an existing file keeps
-    // no old (possibly wider) permissions and is never half-written.
     let tmp = dir.join(format!(".pairing-{}.json.tmp", p.peer_device_id));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     f.write_all(serde_json::to_string_pretty(&rec)?.as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, &path)?;

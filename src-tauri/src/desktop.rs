@@ -58,9 +58,19 @@ pub fn open_window() {
 pub fn close_window() {
     let pid = WINDOW_PID.swap(0, Ordering::SeqCst);
     if pid != 0 {
+        #[cfg(unix)]
         // SAFETY: signalling our own child process by pid.
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
         }
     }
 }

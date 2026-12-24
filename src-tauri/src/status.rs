@@ -63,11 +63,7 @@ pub fn current() -> String {
 
 /// The paired phone's name, from the newest pairing record.
 fn phone_name() -> String {
-    let dir = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
-        .map(|d| d.join("olink"));
+    let dir = Some(crate::util::data_dir());
     let Some(Ok(rd)) = dir.map(std::fs::read_dir) else { return String::new() };
     rd.flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("pairing-"))

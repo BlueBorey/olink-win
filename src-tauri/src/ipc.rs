@@ -1,14 +1,5 @@
-//! The window runs in its own process (`--window`), started when it's
-//! opened and gone when it's closed, so the web view's memory (most of the
-//! app's footprint) is only used while the window is on screen. The
-//! background process (phone link, tray, cast window) talks to it over the
-//! single-instance socket in the private runtime dir (0700: this user only).
-//!
-//! Wire format: JSON lines. The window says `ui` first, then:
-//!   window → background  {"id": n, "cmd": "...", "args": {...}}
-//!   background → window  {"id": n, "ok": value} | {"id": n, "err": "message"}
-//!                        {"event": <events::Event>}   (the "phone" events)
-//!                        {"focus": true}              (bring the window up)
+//! The window runs in its own process (`--window`), talking to the background
+//! process over a Unix socket (Linux) or authenticated loopback TCP (Windows).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,11 +7,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 pub fn socket_path() -> anyhow::Result<PathBuf> {
     Ok(crate::util::private_dir()?.join("instance.sock"))
+}
+
+#[cfg(windows)]
+pub fn endpoint_path() -> anyhow::Result<PathBuf> {
+    Ok(crate::util::private_dir()?.join("ipc.addr"))
+}
+
+#[cfg(windows)]
+pub fn write_endpoint(port: u16, token: &str) -> anyhow::Result<()> {
+    let p = endpoint_path()?;
+    std::fs::write(p, format!("{port} {token}\n"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn read_endpoint() -> Option<(std::net::SocketAddr, String)> {
+    let text = std::fs::read_to_string(endpoint_path().ok()?).ok()?;
+    let mut parts = text.split_whitespace();
+    let port: u16 = parts.next()?.parse().ok()?;
+    let token = parts.next()?.to_string();
+    Some((std::net::SocketAddr::from(([127, 0, 0, 1], port)), token))
 }
 
 // ---------------------------------------------------------------------------
@@ -29,7 +41,6 @@ pub fn socket_path() -> anyhow::Result<PathBuf> {
 type Clients = Mutex<Vec<mpsc::UnboundedSender<String>>>;
 static CLIENTS: Clients = Mutex::new(Vec::new());
 
-/// Whether a window is connected (so events reach a page).
 pub fn window_connected() -> bool {
     let mut c = CLIENTS.lock().unwrap_or_else(|p| p.into_inner());
     c.retain(|tx| !tx.is_closed());
@@ -42,20 +53,18 @@ fn send_to_windows(line: String) -> bool {
     !c.is_empty()
 }
 
-/// Forward a phone event to the window(s).
 pub fn broadcast_event(ev: &crate::events::Event) {
     if let Ok(v) = serde_json::to_value(ev) {
         send_to_windows(json!({ "event": v }).to_string());
     }
 }
 
-/// Ask an open window to come to the front. False if there is none.
 pub fn focus_window() -> bool {
     send_to_windows(json!({ "focus": true }).to_string())
 }
 
-/// Serve the socket: "show" opens the window, "ui" is a window process.
-pub fn serve(listener: std::os::unix::net::UnixListener, on_show: impl Fn() + Send + Sync + 'static) {
+#[cfg(unix)]
+pub fn serve(listener: crate::instance::Listener, on_show: impl Fn() + Send + Sync + 'static) {
     let on_show = Arc::new(on_show);
     tauri::async_runtime::spawn(async move {
         if listener.set_nonblocking(true).is_err() {
@@ -80,12 +89,47 @@ pub fn serve(listener: std::os::unix::net::UnixListener, on_show: impl Fn() + Se
     });
 }
 
-/// `olink status` / `olink cast`: one request, one answer, then close (not a
-/// window: nothing is broadcast to it).
-async fn serve_cli(
-    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-    mut wr: tokio::net::unix::OwnedWriteHalf,
-) {
+#[cfg(windows)]
+pub fn serve(listener: crate::instance::Listener, on_show: impl Fn() + Send + Sync + 'static) {
+    let (listener, token) = listener;
+    let on_show = Arc::new(on_show);
+    let token = Arc::new(token);
+    tauri::async_runtime::spawn(async move {
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { continue };
+            let on_show = on_show.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                let (rd, wr) = stream.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                let first = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line()).await;
+                let Ok(Ok(Some(l))) = first else { return };
+                let Some((tok, cmd)) = l.split_once(' ') else { return };
+                if tok != token.as_str() {
+                    return;
+                }
+                match cmd {
+                    "show" => on_show(),
+                    "ui" => serve_window(lines, wr).await,
+                    "cli" => serve_cli(lines, wr).await,
+                    _ => {}
+                }
+            });
+        }
+    });
+}
+
+async fn serve_cli<R, W>(
+    mut lines: tokio::io::Lines<BufReader<R>>,
+    mut wr: W,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let Ok(Ok(Some(line))) = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line()).await else { return };
     let Ok(req) = serde_json::from_str::<Value>(&line) else { return };
     let reply = match handle(req["cmd"].as_str().unwrap_or_default(), &req["args"]).await {
@@ -95,12 +139,21 @@ async fn serve_cli(
     let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
 }
 
-/// The command-line side of `serve_cli`. None if Olink isn't running.
 pub fn cli_request(cmd: &str, args: Value) -> Option<Result<Value, String>> {
     use std::io::{BufRead, Write};
+    #[cfg(unix)]
     let mut s = std::os::unix::net::UnixStream::connect(socket_path().ok()?).ok()?;
+    #[cfg(windows)]
+    let (mut s, token) = {
+        let (addr, token) = read_endpoint()?;
+        let s = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).ok()?;
+        (s, token)
+    };
     s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    #[cfg(unix)]
     writeln!(s, "cli\n{}", json!({ "cmd": cmd, "args": args })).ok()?;
+    #[cfg(windows)]
+    writeln!(s, "{token} cli\n{}", json!({ "cmd": cmd, "args": args })).ok()?;
     let mut line = String::new();
     std::io::BufReader::new(s).read_line(&mut line).ok()?;
     let v: Value = serde_json::from_str(&line).ok()?;
@@ -110,10 +163,13 @@ pub fn cli_request(cmd: &str, args: Value) -> Option<Result<Value, String>> {
     })
 }
 
-async fn serve_window(
-    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-    mut wr: tokio::net::unix::OwnedWriteHalf,
-) {
+async fn serve_window<R, W>(
+    mut lines: tokio::io::Lines<BufReader<R>>,
+    mut wr: W,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     CLIENTS.lock().unwrap_or_else(|p| p.into_inner()).push(tx.clone());
     let writer = tokio::spawn(async move {
@@ -125,7 +181,7 @@ async fn serve_window(
     });
     while let Ok(Some(line)) = lines.next_line().await {
         if line.len() > 1 << 20 {
-            break; // no legitimate request is this big
+            break;
         }
         let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
         let id = req["id"].clone();
@@ -146,7 +202,6 @@ async fn serve_window(
     crate::util::release_memory();
 }
 
-/// One request from the window: the background half of each command.
 async fn handle(cmd: &str, args: &Value) -> Result<Value, String> {
     let s = |e: anyhow::Error| e.to_string();
     match cmd {
@@ -158,14 +213,11 @@ async fn handle(cmd: &str, args: &Value) -> Result<Value, String> {
         "status" => Ok(json!(crate::status::current())),
         "get_settings" => {
             let mut v = serde_json::to_value(crate::settings::get()).map_err(|e| e.to_string())?;
-            // For the PC name field's placeholder (not a setting: ignored on save).
             v["computer_name"] = json!(crate::settings::computer_name());
-            // Resolved catalog (`en` / `zh-CN`) when `language` is `system`.
             v["effective_language"] = json!(crate::i18n::effective_code());
             Ok(v)
         }
         "set_settings" => {
-            // Typed: only the listed choices deserialize.
             let settings: crate::settings::Settings = serde_json::from_value(args["settings"].clone())
                 .map_err(|e| crate::i18n::t("error.invalid_settings", &[("detail", &e.to_string())]))?;
             let start_on_login = settings.start_on_login;
@@ -186,8 +238,6 @@ async fn handle(cmd: &str, args: &Value) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "send_paths" => {
-            // Paths picked in the native file chooser or dropped on the window,
-            // both handled by the window process's Rust code, never the page.
             let paths: Vec<PathBuf> = serde_json::from_value(args["paths"].clone()).map_err(|e| e.to_string())?;
             crate::scp::pcsend::send_paths(&paths).map_err(s)?;
             Ok(json!(paths.len()))
@@ -211,17 +261,26 @@ struct Client {
 
 static CLIENT: OnceLock<Client> = OnceLock::new();
 
-/// Connect to the background process. `on_event` gets each phone event,
-/// `on_focus` each focus request; when the background process goes away
-/// (quit from the tray), `on_closed` runs.
 pub async fn connect(
     on_event: impl Fn(Value) + Send + 'static,
     on_focus: impl Fn() + Send + 'static,
     on_closed: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<()> {
-    let stream = tokio::net::UnixStream::connect(socket_path()?).await?;
-    let (rd, mut wr) = stream.into_split();
-    wr.write_all(b"ui\n").await?;
+    #[cfg(unix)]
+    let (rd, mut wr) = {
+        let stream = tokio::net::UnixStream::connect(socket_path()?).await?;
+        let (rd, mut wr) = stream.into_split();
+        wr.write_all(b"ui\n").await?;
+        (rd, wr)
+    };
+    #[cfg(windows)]
+    let (rd, mut wr) = {
+        let (addr, token) = read_endpoint().ok_or_else(|| anyhow::anyhow!("background process not running"))?;
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        let (rd, mut wr) = stream.into_split();
+        wr.write_all(format!("{token} ui\n").as_bytes()).await?;
+        (rd, wr)
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     CLIENT
         .set(Client { tx, pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1) })
@@ -257,7 +316,6 @@ pub async fn connect(
     Ok(())
 }
 
-/// Run a command in the background process.
 pub async fn call(cmd: &str, args: Value) -> Result<Value, String> {
     let client = CLIENT.get().ok_or_else(|| crate::i18n::t("error.not_background", &[]))?;
     let id = client.next.fetch_add(1, Ordering::SeqCst);

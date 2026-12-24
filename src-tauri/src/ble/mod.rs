@@ -8,7 +8,15 @@
 //!
 //! It stays as a diagnostic, `olink ble-probe` (see [`probe`]).
 
+#[cfg(target_os = "linux")]
 pub mod probe;
+
+#[cfg(not(target_os = "linux"))]
+pub mod probe {
+    pub async fn run(_args: &[String]) -> anyhow::Result<()> {
+        anyhow::bail!("ble-probe is only supported on Linux")
+    }
+}
 
 /// The ONet GATT service the Windows app advertises (16-bit `0xAA16`).
 pub const PAIRING_SERVICE_UUID: &str = "0000aa16-0000-1000-8000-00805f9b34fb";

@@ -22,8 +22,8 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, ECDH_P256};
-use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
+use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
+use p256::{PublicKey, SecretKey};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -35,7 +35,7 @@ pub struct AuthInfo {
     pub id: [u8; 8],
     /// Reusable P-256 key (aws-lc-rs, constant-time): the video and audio
     /// channels each run the ECDH with it.
-    secret: PrivateKey,
+    secret: SecretKey,
     /// AES-256 session key we give the phone in AuthSuccess.
     pub session_key: [u8; 32],
     pub timestamp: u64,
@@ -45,7 +45,7 @@ impl AuthInfo {
     pub fn generate() -> Self {
         Self {
             id: rand::random(),
-            secret: PrivateKey::generate(&ECDH_P256).expect("P-256 keygen"),
+            secret: SecretKey::random(&mut rand::rngs::OsRng),
             session_key: rand::random(),
             timestamp: now_ms(),
         }
@@ -53,11 +53,14 @@ impl AuthInfo {
 
     /// `odmf_auth_info`: `{"id","public_key"(X.509 SPKI),"timestamp","auth_version":1}`.
     pub fn json(&self) -> anyhow::Result<String> {
-        let pk = self.secret.compute_public_key().map_err(|_| anyhow::anyhow!("P-256 public key failed"))?;
-        let spki: PublicKeyX509Der = pk.as_der().map_err(|_| anyhow::anyhow!("SPKI encoding failed"))?;
+        let spki = self
+            .secret
+            .public_key()
+            .to_public_key_der()
+            .map_err(|_| anyhow::anyhow!("SPKI encoding failed"))?;
         Ok(json!({
             "id": B64.encode(self.id),
-            "public_key": B64.encode(spki.as_ref()),
+            "public_key": B64.encode(spki.as_bytes()),
             "timestamp": self.timestamp.to_string(),
             "auth_version": 1,
         })
@@ -67,11 +70,15 @@ impl AuthInfo {
     /// ECDH with the phone's X.509 public key → raw 32-byte x-coordinate,
     /// which ODMF uses directly as the AES-256 key (Java `KeyAgreement`).
     fn shared_key(&self, phone_spki_b64: &str) -> anyhow::Result<[u8; 32]> {
-        // X.509 SPKI, parsed and checked to be a P-256 point by aws-lc-rs.
         let spki = B64.decode(phone_spki_b64)?;
-        agree(&self.secret, &UnparsedPublicKey::new(&ECDH_P256, &spki), anyhow::anyhow!("ECDH with the phone's key failed"), |z| {
-            z.try_into().map_err(|_| anyhow::anyhow!("unexpected shared-secret length"))
-        })
+        let peer = PublicKey::from_public_key_der(&spki)
+            .map_err(|_| anyhow::anyhow!("invalid phone P-256 SPKI"))?;
+        let shared = p256::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), peer.as_affine());
+        shared
+            .raw_secret_bytes()
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("unexpected shared-secret length"))
     }
 }
 
@@ -387,9 +394,15 @@ async fn write_half(w: &mut (impl AsyncWriteExt + Unpin), b: &[u8]) -> anyhow::R
 /// `odmf-peer-messages.jsonl` in the private runtime dir.
 fn log_peer(dir: &Option<std::path::PathBuf>, dir_label: &str, msg: &Value) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = dir else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("odmf-peer-messages.jsonl")) {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("odmf-peer-messages.jsonl"))
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("odmf-peer-messages.jsonl"));
+    if let Ok(mut f) = file {
         let _ = writeln!(f, "{dir_label} {msg}");
     }
 }
@@ -406,10 +419,15 @@ mod tests {
         let info: Value = serde_json::from_str(&ours.json().unwrap()).unwrap();
         // Phone: parse our key, make its own, ECDH.
         let our_spki = B64.decode(info["public_key"].as_str().unwrap()).unwrap();
-        let phone = PrivateKey::generate(&ECDH_P256).unwrap();
-        let k_phone: [u8; 32] = agree(&phone, &UnparsedPublicKey::new(&ECDH_P256, &our_spki), (), |z| Ok(z.try_into().unwrap())).unwrap();
-        let phone_der: PublicKeyX509Der = phone.compute_public_key().unwrap().as_der().unwrap();
-        let phone_spki = B64.encode(phone_der.as_ref());
+        let our_pub = p256::PublicKey::from_public_key_der(&our_spki).unwrap();
+        let phone = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let k_phone: [u8; 32] = p256::ecdh::diffie_hellman(phone.to_nonzero_scalar(), our_pub.as_affine())
+            .raw_secret_bytes()
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let phone_der = phone.public_key().to_public_key_der().unwrap();
+        let phone_spki = B64.encode(phone_der.as_bytes());
         // Server derives the same key from the phone's public key.
         assert_eq!(ours.shared_key(&phone_spki).unwrap(), k_phone);
         // Phone encrypts id with aad = timestamp; we decrypt it.

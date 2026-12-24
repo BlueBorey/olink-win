@@ -41,6 +41,13 @@ fn in_build_tree(exe: &std::path::Path) -> bool {
 /// Make the autostart entry match the setting. Only installed copies (the
 /// package, an AppImage) register themselves, never a build-folder binary.
 pub fn sync(enabled: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = enabled;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
     if cfg!(debug_assertions) || program().is_none_or(|p| std::env::var_os("APPIMAGE").is_none() && in_build_tree(&p)) {
         return Ok(());
     }
@@ -67,6 +74,7 @@ pub fn sync(enabled: bool) -> anyhow::Result<()> {
     std::fs::write(&tmp, entry)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+    }
 }
 
 #[cfg(test)]

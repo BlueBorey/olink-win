@@ -141,12 +141,7 @@ impl Default for Settings {
 }
 
 fn path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("olink").join("settings.json")
+    crate::util::config_dir().join("settings.json")
 }
 
 static CURRENT: LazyLock<RwLock<Settings>> = LazyLock::new(|| {
@@ -159,13 +154,16 @@ pub fn get() -> Settings {
     CURRENT.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// This computer's name (hostname without the domain), or "Linux".
+/// This computer's name (hostname without the domain), or "PC".
 pub fn computer_name() -> String {
+    #[cfg(windows)]
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(not(windows))]
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let host = host.trim().split('.').next().unwrap_or_default();
     match PcName::try_from(host.to_string()) {
         Ok(n) if !n.0.is_empty() => n.0,
-        _ => "Linux".into(),
+        _ => if cfg!(windows) { "Windows".into() } else { "Linux".into() },
     }
 }
 

@@ -8,7 +8,46 @@ pub mod dbr;
 pub mod epi;
 pub mod icdf;
 pub mod oshare;
+#[cfg(target_os = "linux")]
 pub mod castrx;
+#[cfg(not(target_os = "linux"))]
+pub mod castrx {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Media {
+        Video,
+        Audio,
+    }
+    impl Media {
+        pub fn from_transport_bus_id(id: &str) -> Self {
+            if id.to_ascii_lowercase().contains("audio") {
+                Self::Audio
+            } else {
+                Self::Video
+            }
+        }
+    }
+    pub struct Receiver;
+    impl Receiver {
+        pub fn start(
+            _media: Media,
+            _peer_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+        ) -> anyhow::Result<Self> {
+            anyhow::bail!("Phone screen cast on Windows is planned for Phase 2 (WebView2 WebRTC)")
+        }
+        pub fn on_peer_message(&self, _msg: &serde_json::Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    pub fn use_external_gtk() {}
+    pub fn retitle_cast_window() {}
+    pub fn media_from_transport_bus_id(id: &str) -> Media {
+        if id.to_ascii_lowercase().contains("audio") {
+            Media::Audio
+        } else {
+            Media::Video
+        }
+    }
+}
 pub mod uibc;
 pub mod odmf;
 pub mod pcsend;

@@ -180,7 +180,7 @@ impl rustls::client::danger::ServerCertVerifier for PhonePinVerifier {
 }
 
 fn connector(info: &OshareInfo, ip: &str, port: u16, alpn_http1: bool) -> anyhow::Result<tokio_rustls::TlsConnector> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(info.cert_pem.as_bytes()).collect::<Result<_, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(info.key_pem.as_bytes())?;
