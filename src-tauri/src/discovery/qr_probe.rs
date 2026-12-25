@@ -123,10 +123,12 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
                     match crate::scp::server::accept(&mut s, &me).await {
                         Ok(p) => {
                             let cipher = Some(crate::scp::ukey2::SessionCipher::new(&p.ukey2));
-                            // The QR holds no secret, so anyone on the network can get this
-                            // far. Nothing is saved, and the phone isn't let in, unless the
-                            // user says this is the phone they're pairing.
-                            if !crate::approval::ask_pairing(&p.peer_sync.device_name, &p.peer_sync.model_id, peer.ip()).await {
+                            // Auto-approve reconnects from a phone that was already explicitly
+                            // paired and saved in `data_dir`. Only unknown (or forgotten) devices
+                            // prompt the user for confirmation.
+                            if is_already_paired(&p.peer_device_id) {
+                                println!("  ✓ recognized paired device {:?} ({}); auto-approving reconnect", p.peer_sync.device_name, p.peer_device_id);
+                            } else if !crate::approval::ask_pairing(&p.peer_sync.device_name, &p.peer_sync.model_id, peer.ip()).await {
                                 println!("  ✗ pairing with {:?} ({peer}) not allowed", p.peer_sync.device_name);
                                 crate::scp::server::observe(&mut s, cipher, None, 25, false).await;
                                 return;
@@ -1238,6 +1240,48 @@ fn pairing_dir() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::util::data_dir())
 }
 
+fn is_valid_peer_device_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_already_paired_in_dir(dir: &std::path::Path, peer_device_id: &str) -> bool {
+    if !is_valid_peer_device_id(peer_device_id) {
+        return false;
+    }
+    let expected_name = format!("pairing-{}.json", peer_device_id);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.eq_ignore_ascii_case(&expected_name) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let id_ok = rec["peer_device_id"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(peer_device_id));
+        let ksc_ok = rec["ksc"].as_str().is_some_and(|s| !s.is_empty());
+        if id_ok && ksc_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_already_paired(peer_device_id: &str) -> bool {
+    let Ok(dir) = pairing_dir() else {
+        return false;
+    };
+    is_already_paired_in_dir(&dir, peer_device_id)
+}
+
 fn save_pairing(p: &crate::scp::server::Paired) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write;
     let dir = crate::util::data_dir();
@@ -1281,4 +1325,33 @@ fn save_pairing(p: &crate::scp::server::Paired) -> anyhow::Result<std::path::Pat
     f.sync_all()?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn already_paired_check_handles_known_unknown_and_invalid_ids() {
+        let dir = std::env::temp_dir().join(format!("olink-pair-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!is_already_paired_in_dir(&dir, "7E13CD8E76FF"));
+        assert!(!is_already_paired_in_dir(&dir, "../evil"));
+        assert!(!is_already_paired_in_dir(&dir, ""));
+
+        std::fs::write(
+            dir.join("pairing-7E13CD8E76FF.json"),
+            r#"{"peer_device_id":"7E13CD8E76FF","ksc":"deadbeef"}"#,
+        )
+        .unwrap();
+        assert!(is_already_paired_in_dir(&dir, "7E13CD8E76FF"));
+        assert!(is_already_paired_in_dir(&dir, "7e13cd8e76ff"));
+        assert!(!is_already_paired_in_dir(&dir, "AABBCCDDEEFF"));
+
+        std::fs::write(dir.join("pairing-112233445566.json"), r#"{"peer_device_id":"112233445566"}"#).unwrap();
+        assert!(!is_already_paired_in_dir(&dir, "112233445566"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
