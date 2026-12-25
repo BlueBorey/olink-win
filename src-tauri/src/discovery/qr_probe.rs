@@ -593,8 +593,37 @@ fn t0() -> &'static Instant {
     T0.get_or_init(Instant::now)
 }
 
-/// The IPv4 address of the default-route interface.
+/// The IPv4 address of the interface phones on Wi-Fi can reach.
+/// Supports `OLINK_IP` override; on Windows prefers an active WLAN/Wi-Fi
+/// adapter (skipping Mobile Hotspot 192.168.137.*) over wired Ethernet,
+/// since campus/office networks often put Wi-Fi and Ethernet on separate VLANs.
 fn local_ip() -> anyhow::Result<String> {
+    if let Ok(ip) = std::env::var("OLINK_IP") {
+        let ip = ip.trim().to_string();
+        if !ip.is_empty() {
+            return Ok(ip);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -match '^(WLAN|Wi-Fi)' -and $_.IPAddress -notmatch '^(127\\.|169\\.254\\.|192\\.168\\.137\\.)' } | Sort-Object InterfaceAlias | Select-Object -First 1 -ExpandProperty IPAddress)",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(out) = out {
+            let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Ok(ip);
+            }
+        }
+    }
     let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
     s.connect("192.0.2.1:9")?; // TEST-NET; no packet is sent for UDP connect
     Ok(s.local_addr()?.ip().to_string())

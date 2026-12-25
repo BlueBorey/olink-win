@@ -1,10 +1,11 @@
-$ErrorActionPreference = "SilentlyContinue"
-# Stop official OPPO Connect UI & services so TCP 10152 is free for Olink
-Get-Process -Name "O+Connect","oplus_remote_ui","devicespace","pantaChannelService","oplus_remote_service" | Stop-Process -Force
+$log = "C:\Users\Borey\projects\olink-win\stop-oppo.log"
+"=== $(Get-Date) ===" | Set-Content $log
 foreach ($svc in @("O+Connect Service", "OplusRemoteService")) {
-    Set-Service -Name $svc -StartupType Manual
-    Stop-Service -Name $svc -Force
+    (& sc.exe config "$svc" start= disabled 2>&1) | Add-Content $log
+    (& sc.exe failure "$svc" reset= 0 actions= "" 2>&1) | Add-Content $log
+    (& sc.exe stop "$svc" 2>&1) | Add-Content $log
 }
-# Ensure no lingering processes remain
 Start-Sleep -Milliseconds 800
-Get-Process -Name "O+Connect","oplus_remote_ui","devicespace","pantaChannelService","oplus_remote_service" | Stop-Process -Force
+foreach ($proc in @("O+Connect.exe","oplus_remote_ui.exe","devicespace.exe","pantaChannelService.exe","oplus_remote_service.exe")) {
+    (& taskkill.exe /F /IM $proc 2>&1) | Add-Content $log
+}
