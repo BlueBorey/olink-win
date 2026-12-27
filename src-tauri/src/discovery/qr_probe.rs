@@ -1336,17 +1336,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("olink-pair-test-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        assert!(!is_already_paired_in_dir(&dir, "7E13CD8E76FF"));
+        assert!(!is_already_paired_in_dir(&dir, "0123456789AB"));
         assert!(!is_already_paired_in_dir(&dir, "../evil"));
         assert!(!is_already_paired_in_dir(&dir, ""));
 
         std::fs::write(
-            dir.join("pairing-7E13CD8E76FF.json"),
-            r#"{"peer_device_id":"7E13CD8E76FF","ksc":"deadbeef"}"#,
+            dir.join("pairing-0123456789AB.json"),
+            r#"{"peer_device_id":"0123456789AB","ksc":"deadbeef"}"#,
         )
         .unwrap();
-        assert!(is_already_paired_in_dir(&dir, "7E13CD8E76FF"));
-        assert!(is_already_paired_in_dir(&dir, "7e13cd8e76ff"));
+        assert!(is_already_paired_in_dir(&dir, "0123456789AB"));
+        assert!(is_already_paired_in_dir(&dir, "0123456789ab"));
         assert!(!is_already_paired_in_dir(&dir, "AABBCCDDEEFF"));
 
         std::fs::write(dir.join("pairing-112233445566.json"), r#"{"peer_device_id":"112233445566"}"#).unwrap();
